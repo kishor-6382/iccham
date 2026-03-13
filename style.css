@@ -849,12 +849,22 @@ p {
     .action-btn {
         font-size: 1rem;
         padding: 8px 0;
-        pointer-events: none;
         transition: opacity 0.3s ease;
     }
 
     .interaction-actions {
         gap: 10px;
+    }
+
+    #clips-container {
+        height: calc(100vh - 80px) !important; /* Take full height minus bottom nav */
+        margin: -20px -5% 0 -5%; /* Negate dashboard-content padding */
+        border-radius: 0;
+    }
+
+    #clips-feed {
+        border-radius: 0 !important; /* Remove borders for immersive mobile look */
+        max-width: 100% !important;
     }
 }
 
