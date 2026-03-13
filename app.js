@@ -12,6 +12,56 @@ const DB_LIKES_KEY = 'iccham_likes';     // stores state: { [targetId]: [likerEm
 const DB_BLOCKS_KEY = 'iccham_blocks';   // stores state: { [userEmail]: [blockedUserId_1, blockedUserId_2] }
 const DB_CALLS_KEY = 'iccham_calls';     // stores active cross-tab calls
 
+// === Cloud Sync via Socket.IO ===
+let socket = null;
+let isDbInitialized = false;
+
+if (typeof io !== 'undefined') {
+    socket = io();
+
+    // 1. Initial Load of all DB keys from Cloud
+    socket.on('db_init', (serverDb) => {
+        Object.keys(serverDb).forEach(key => {
+            if (serverDb[key]) {
+                localStorage.setItem(key, serverDb[key]);
+            }
+        });
+        isDbInitialized = true;
+        console.log("Database initialized from server!");
+        
+        // Render UI if needed after fetch
+        if (currentUser) {
+            renderProfiles();
+            renderMatchesTab();
+            renderMessagesTab();
+        }
+    });
+
+    // 2. Real-time updates from other devices
+    socket.on('db_broadcast', (data) => {
+        const { key, value } = data;
+        localStorage.setItem(key, value);
+        console.log(`Received update for ${key}`);
+
+        // Trigger our usual local storage handler manually
+        window.dispatchEvent(new StorageEvent('storage', {
+            key: key,
+            newValue: value
+        }));
+    });
+}
+
+// Custom wrapper to replace localStorage.setItem
+function syncDbSetItem(key, value) {
+    // 1. Save to local browser memory
+    localStorage.setItem(key, value);
+    
+    // 2. Broadcast to other devices
+    if (socket && isDbInitialized) {
+        socket.emit('db_update', { key, value });
+    }
+}
+
 // Mock Data for "Browse" feed
 const mockProfiles = [
     { id: 1, name: "Aisha", age: 24, gender: "female", bio: "Love traveling and coffee", location: "Mumbai", photo: "https://images.unsplash.com/photo-1544005313-94ddf0286df2?auto=format&fit=crop&q=80&w=800", interests: ["travel", "coffee"] },
@@ -165,7 +215,7 @@ function setupCoreListeners() {
                             if (myActiveCall.caller === currentUser.email) {
                                 const latestCalls = JSON.parse(localStorage.getItem(DB_CALLS_KEY) || '{}');
                                 delete latestCalls[currentUser.email];
-                                localStorage.setItem(DB_CALLS_KEY, JSON.stringify(latestCalls));
+                                syncDbSetItem(DB_CALLS_KEY, JSON.stringify(latestCalls));
                             }
                         }
                     } else {
@@ -447,7 +497,7 @@ function renderChatHistory() {
     });
 
     if (hasUnread) {
-        localStorage.setItem(DB_CHATS_KEY, JSON.stringify(allChats));
+        syncDbSetItem(DB_CHATS_KEY, JSON.stringify(allChats));
     }
 
     // Scroll to bottom
@@ -492,7 +542,7 @@ function appendMessageToStorage(messageData) {
         isRead: false
     });
 
-    localStorage.setItem(DB_CHATS_KEY, JSON.stringify(allChats));
+    syncDbSetItem(DB_CHATS_KEY, JSON.stringify(allChats));
 
     renderChatHistory();
     // Re-render sidebar to show last message
@@ -697,7 +747,7 @@ function handleSignup(e) {
     }
 
     users[email] = { password, email };
-    localStorage.setItem(DB_USERS_KEY, JSON.stringify(users));
+    syncDbSetItem(DB_USERS_KEY, JSON.stringify(users));
 
     // Store initial minimal data for the session
     currentUser = users[email];
@@ -824,7 +874,7 @@ window.handleRenameProfile = function () {
         users[currentUser.email] = currentUser;
 
         // Save back to local storage
-        localStorage.setItem(DB_USERS_KEY, JSON.stringify(users));
+        syncDbSetItem(DB_USERS_KEY, JSON.stringify(users));
         localStorage.setItem(DB_CURRENT_USER_KEY, JSON.stringify(currentUser));
 
         // Update UI locally
@@ -845,7 +895,7 @@ window.handleDeactivateAccount = function () {
 
         // 1. Remove from Users DB
         delete users[email];
-        localStorage.setItem(DB_USERS_KEY, JSON.stringify(users));
+        syncDbSetItem(DB_USERS_KEY, JSON.stringify(users));
 
         // 2. Remove Match references
         let allMatches = JSON.parse(localStorage.getItem(DB_MATCHES_KEY) || '{}');
@@ -855,7 +905,7 @@ window.handleDeactivateAccount = function () {
                 delete relations[email]; // delete incoming references
             }
         }
-        localStorage.setItem(DB_MATCHES_KEY, JSON.stringify(allMatches));
+        syncDbSetItem(DB_MATCHES_KEY, JSON.stringify(allMatches));
 
         // 3. Log out and clear current user
         currentUser = null;
@@ -910,7 +960,7 @@ function handlePasswordUpdate(e) {
     let users = JSON.parse(localStorage.getItem(DB_USERS_KEY) || '{}');
     if (users[resettingEmail]) {
         users[resettingEmail].password = newPassword;
-        localStorage.setItem(DB_USERS_KEY, JSON.stringify(users));
+        syncDbSetItem(DB_USERS_KEY, JSON.stringify(users));
         showToast("Password updated successfully!");
 
         // Reset state & go logic
@@ -979,7 +1029,7 @@ function handleProfileSave(e) {
     let users = JSON.parse(localStorage.getItem(DB_USERS_KEY) || '{}');
     try {
         users[currentUser.email] = currentUser;
-        localStorage.setItem(DB_USERS_KEY, JSON.stringify(users));
+        syncDbSetItem(DB_USERS_KEY, JSON.stringify(users));
         localStorage.setItem(DB_CURRENT_USER_KEY, JSON.stringify(currentUser));
     } catch (err) {
         if (err.name === 'QuotaExceededError' || err.code === 22) {
@@ -1299,7 +1349,7 @@ window.postClipComment = function (profileId) {
     if (!allComments[profileId]) allComments[profileId] = [];
 
     allComments[profileId].push({ author: currentUser.name || "User", text: text, email: currentUser.email });
-    localStorage.setItem(DB_COMMENTS_KEY, JSON.stringify(allComments));
+    syncDbSetItem(DB_COMMENTS_KEY, JSON.stringify(allComments));
 
     input.value = '';
     
@@ -1330,7 +1380,7 @@ window.deleteClipComment = function (profileId, commentIndex) {
     if (comment.email === currentUser.email || comment.author === currentUser.name) {
         if(confirm("Delete this comment?")) {
             allComments[profileId].splice(commentIndex, 1);
-            localStorage.setItem(DB_COMMENTS_KEY, JSON.stringify(allComments));
+            syncDbSetItem(DB_COMMENTS_KEY, JSON.stringify(allComments));
             
             showToast("Comment deleted.");
             
@@ -1359,13 +1409,13 @@ window.handleLike = function (targetId) {
 
     if (!allLikes[targetId].includes(currentUser.email)) {
         allLikes[targetId].push(currentUser.email);
-        localStorage.setItem(DB_LIKES_KEY, JSON.stringify(allLikes));
+        syncDbSetItem(DB_LIKES_KEY, JSON.stringify(allLikes));
         showToast('Profile Liked!');
         renderProfiles();
     } else {
         // Unlike if already liked
         allLikes[targetId] = allLikes[targetId].filter(email => email !== currentUser.email);
-        localStorage.setItem(DB_LIKES_KEY, JSON.stringify(allLikes));
+        syncDbSetItem(DB_LIKES_KEY, JSON.stringify(allLikes));
         showToast('Like removed');
         renderProfiles();
     }
@@ -1380,7 +1430,7 @@ window.handleBlock = function (targetId, targetName) {
         const stringId = String(targetId);
         if (!allBlocks[currentUser.email].includes(stringId)) {
             allBlocks[currentUser.email].push(stringId);
-            localStorage.setItem(DB_BLOCKS_KEY, JSON.stringify(allBlocks));
+            syncDbSetItem(DB_BLOCKS_KEY, JSON.stringify(allBlocks));
             showToast(`${targetName} has been blocked.`);
             // Update all views to prune the blocked user
             renderProfiles();
@@ -1448,7 +1498,7 @@ window.handleUnblock = function (targetId, targetName) {
 
     const stringId = String(targetId);
     allBlocks[currentUser.email] = allBlocks[currentUser.email].filter(id => id !== stringId);
-    localStorage.setItem(DB_BLOCKS_KEY, JSON.stringify(allBlocks));
+    syncDbSetItem(DB_BLOCKS_KEY, JSON.stringify(allBlocks));
 
     showToast(`${targetName} has been unblocked.`);
 
@@ -1476,7 +1526,7 @@ window.submitComment = function (e, name) {
     if (!allComments[name]) allComments[name] = [];
 
     allComments[name].push({ author: currentUser.name || "User", text: text });
-    localStorage.setItem(DB_COMMENTS_KEY, JSON.stringify(allComments));
+    syncDbSetItem(DB_COMMENTS_KEY, JSON.stringify(allComments));
 
     input.value = '';
     renderProfiles(); // Re-render to show new comment
@@ -1501,7 +1551,7 @@ window.handleMatchAction = function (name, actionType) {
         showToast(`Match request sent to ${name}!`);
 
         // Render right away to show the "Request Sent (Pending)..." button
-        localStorage.setItem(DB_MATCHES_KEY, JSON.stringify(allMatches));
+        syncDbSetItem(DB_MATCHES_KEY, JSON.stringify(allMatches));
         renderProfiles();
         return;
     } else if (actionType === 'accept') {
@@ -1518,7 +1568,7 @@ window.handleMatchAction = function (name, actionType) {
         let targetName = targetProfile ? targetProfile.name : name;
 
         // Cleanup pending flags
-        localStorage.setItem(DB_MATCHES_KEY, JSON.stringify(allMatches));
+        syncDbSetItem(DB_MATCHES_KEY, JSON.stringify(allMatches));
 
         let dateIdeas = [
             "Coffee at 6 PM ☕",
@@ -1566,7 +1616,7 @@ window.handleMatchAction = function (name, actionType) {
         showToast("Match request rejected.");
     }
 
-    localStorage.setItem(DB_MATCHES_KEY, JSON.stringify(allMatches));
+    syncDbSetItem(DB_MATCHES_KEY, JSON.stringify(allMatches));
     renderProfiles(); // Re-render to update buttons
 }
 
@@ -1600,7 +1650,7 @@ window.startCall = function (type, name) {
         type: type // 'audio', 'video'
     };
 
-    localStorage.setItem(DB_CALLS_KEY, JSON.stringify(calls));
+    syncDbSetItem(DB_CALLS_KEY, JSON.stringify(calls));
 
     // Show local UI that we are calling
     showActiveCallModal(type, target.id, true);
@@ -1703,7 +1753,7 @@ window.acceptCall = function () {
 
     if (incomingCallKey) {
         calls[incomingCallKey].status = 'accepted';
-        localStorage.setItem(DB_CALLS_KEY, JSON.stringify(calls));
+        syncDbSetItem(DB_CALLS_KEY, JSON.stringify(calls));
         showActiveCallModal(calls[incomingCallKey].type, incomingCallKey, false);
     }
 }
@@ -1716,7 +1766,7 @@ window.declineCall = function () {
 
     if (incomingCallKey) {
         calls[incomingCallKey].status = 'declined';
-        localStorage.setItem(DB_CALLS_KEY, JSON.stringify(calls));
+        syncDbSetItem(DB_CALLS_KEY, JSON.stringify(calls));
         hideCallModals();
     }
 }
@@ -1728,7 +1778,7 @@ window.endCall = function () {
 
     if (activeCallKey) {
         calls[activeCallKey].status = 'ended';
-        localStorage.setItem(DB_CALLS_KEY, JSON.stringify(calls));
+        syncDbSetItem(DB_CALLS_KEY, JSON.stringify(calls));
         hideCallModals();
     }
 }
