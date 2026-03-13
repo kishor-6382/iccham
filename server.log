@@ -1,2 +1,12 @@
-127.0.0.1 - - [12/Mar/2026 22:54:43] "HEAD / HTTP/1.1" 200 -
-127.0.0.1 - - [12/Mar/2026 22:54:45] "HEAD / HTTP/1.1" 200 -
+=================================
+🚀 Iccham Sync Server Running!
+👉 http://localhost:3000
+=================================
+A user connected: K6EIn2B-DFeRLOpAAAAB
+A user connected: YFYC-XrQJ0m4oD2YAAAD
+[DB UPDATE] Key: iccham_users updated by K6EIn2B-DFeRLOpAAAAB. Size: 76 chars
+[DB UPDATE] Key: iccham_users updated by K6EIn2B-DFeRLOpAAAAB. Size: 244 chars
+[DB UPDATE] Key: iccham_users updated by YFYC-XrQJ0m4oD2YAAAD. Size: 319 chars
+[DB UPDATE] Key: iccham_users updated by YFYC-XrQJ0m4oD2YAAAD. Size: 476 chars
+User disconnected: K6EIn2B-DFeRLOpAAAAB
+User disconnected: YFYC-XrQJ0m4oD2YAAAD

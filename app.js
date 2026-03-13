@@ -22,8 +22,14 @@ if (typeof io !== 'undefined') {
     // 1. Initial Load of all DB keys from Cloud
     socket.on('db_init', (serverDb) => {
         Object.keys(serverDb).forEach(key => {
-            if (serverDb[key]) {
+            if (serverDb[key] && serverDb[key] !== '{}') {
                 localStorage.setItem(key, serverDb[key]);
+                
+                // Trigger our usual local storage handler manually
+                window.dispatchEvent(new StorageEvent('storage', {
+                    key: key,
+                    newValue: serverDb[key]
+                }));
             }
         });
         isDbInitialized = true;
@@ -43,7 +49,7 @@ if (typeof io !== 'undefined') {
         localStorage.setItem(key, value);
         console.log(`Received update for ${key}`);
 
-        // Trigger our usual local storage handler manually
+        // Trigger our usual local storage handler manually (needed because same-window storage set doesn't fire event)
         window.dispatchEvent(new StorageEvent('storage', {
             key: key,
             newValue: value
@@ -57,7 +63,7 @@ function syncDbSetItem(key, value) {
     localStorage.setItem(key, value);
     
     // 2. Broadcast to other devices
-    if (socket && isDbInitialized) {
+    if (socket) {
         socket.emit('db_update', { key, value });
     }
 }
@@ -150,7 +156,7 @@ function setupCoreListeners() {
     // Sync across tabs
     window.addEventListener('storage', (e) => {
         if (!currentUser) return;
-        if (e.key === DB_MATCHES_KEY || e.key === DB_COMMENTS_KEY) {
+        if (e.key === DB_MATCHES_KEY || e.key === DB_COMMENTS_KEY || e.key === DB_USERS_KEY) {
             renderProfiles();
             renderMatchesTab();
             renderMessagesTab();
