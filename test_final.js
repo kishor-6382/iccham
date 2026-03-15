@@ -31,7 +31,8 @@ const { chromium } = require('playwright');
         document.getElementById('signup-form').dispatchEvent(new Event('submit'));
     });
     
-    await page1.waitForTimeout(1000); 
+    // Give Firebase Auth time to create account and onAuthStateChanged to fire
+    await page1.waitForTimeout(3000); 
     
     console.log("Mobile 1: Creating profile...");
     await page1.evaluate(() => {
@@ -48,7 +49,7 @@ const { chromium } = require('playwright');
         document.getElementById('profile-form').dispatchEvent(new Event('submit'));
     });
     
-    await page1.waitForTimeout(2000); 
+    await page1.waitForTimeout(3000); 
     
     console.log("Checking Mobile 2's DB...");
     const users2 = await page2.evaluate(() => localStorage.getItem('iccham_users'));
@@ -62,7 +63,8 @@ const { chromium } = require('playwright');
         document.getElementById('signup-form').dispatchEvent(new Event('submit'));
     });
     
-    await page2.waitForTimeout(1000);
+    // Give Firebase Auth time to create account and onAuthStateChanged to fire
+    await page2.waitForTimeout(3000);
     
     console.log("Mobile 2: Creating profile...");
     await page2.evaluate(() => {
@@ -76,7 +78,8 @@ const { chromium } = require('playwright');
         document.getElementById('profile-form').dispatchEvent(new Event('submit'));
     });
     
-    await page2.waitForTimeout(2000);
+    // Give Firestore sync time
+    await page2.waitForTimeout(3000);
     
     console.log("Checking Mobile 1's DB...");
     const users1 = await page1.evaluate(() => localStorage.getItem('iccham_users'));

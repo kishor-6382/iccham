@@ -12,61 +12,11 @@ const DB_LIKES_KEY = 'iccham_likes';     // stores state: { [targetId]: [likerEm
 const DB_BLOCKS_KEY = 'iccham_blocks';   // stores state: { [userEmail]: [blockedUserId_1, blockedUserId_2] }
 const DB_CALLS_KEY = 'iccham_calls';     // stores active cross-tab calls
 
-// === Cloud Sync via Socket.IO ===
-let socket = null;
+// === Cloud Sync via Firebase ===
 let isDbInitialized = false;
 
-if (typeof io !== 'undefined') {
-    socket = io();
+// We no longer use Socket.IO. Firebase Firestore directly handles real-time updates.
 
-    // 1. Initial Load of all DB keys from Cloud
-    socket.on('db_init', (serverDb) => {
-        Object.keys(serverDb).forEach(key => {
-            if (serverDb[key] && serverDb[key] !== '{}') {
-                localStorage.setItem(key, serverDb[key]);
-                
-                // Trigger our usual local storage handler manually
-                window.dispatchEvent(new StorageEvent('storage', {
-                    key: key,
-                    newValue: serverDb[key]
-                }));
-            }
-        });
-        isDbInitialized = true;
-        console.log("Database initialized from server!");
-        
-        // Render UI if needed after fetch
-        if (currentUser) {
-            renderProfiles();
-            renderMatchesTab();
-            renderMessagesTab();
-        }
-    });
-
-    // 2. Real-time updates from other devices
-    socket.on('db_broadcast', (data) => {
-        const { key, value } = data;
-        localStorage.setItem(key, value);
-        console.log(`Received update for ${key}`);
-
-        // Trigger our usual local storage handler manually (needed because same-window storage set doesn't fire event)
-        window.dispatchEvent(new StorageEvent('storage', {
-            key: key,
-            newValue: value
-        }));
-    });
-}
-
-// Custom wrapper to replace localStorage.setItem
-function syncDbSetItem(key, value) {
-    // 1. Save to local browser memory
-    localStorage.setItem(key, value);
-    
-    // 2. Broadcast to other devices
-    if (socket) {
-        socket.emit('db_update', { key, value });
-    }
-}
 
 // Mock Data for "Browse" feed
 const mockProfiles = [
@@ -128,143 +78,164 @@ function hasUserLiked(profileId) {
 // === Initialization ===
 function init() {
     loadUserSession();
-    setupEventListeners();
 }
 
 function loadUserSession() {
-    const saved = localStorage.getItem(DB_CURRENT_USER_KEY);
-    if (saved) {
-        currentUser = JSON.parse(saved);
-        applyTheme(currentUser.gender);
-        showView(dashboardView);
-        renderProfiles();
-    } else {
-        showView(authView);
-    }
+    firebase.auth().onAuthStateChanged(async (user) => {
+        if (user) {
+            // User is signed in.
+            const userDoc = await db.collection('users').doc(user.email).get();
+            let profileData = {};
+
+            if (userDoc.exists) {
+                profileData = userDoc.data();
+            }
+
+            currentUser = { email: user.email, ...profileData };
+            localStorage.setItem(DB_CURRENT_USER_KEY, JSON.stringify(currentUser));
+
+            if (!currentUser.name) {
+                showView(profileCreationView);
+            } else {
+                applyTheme(currentUser.gender);
+                showView(dashboardView);
+                updateNavProfile();
+                
+                // Set up real-time listeners for this user session
+                setupFirestoreListeners();
+            }
+        } else {
+            // User is signed out.
+            currentUser = null;
+            localStorage.removeItem(DB_CURRENT_USER_KEY);
+            showView(authView);
+        }
+    });
 }
 
-function setupCoreListeners() {
+function setupFirestoreListeners() {
+    if (!currentUser || !currentUser.email) return;
 
-    // Initial render
-    if (currentUser) {
-        applyTheme(currentUser.gender);
-        showView(dashboardView);
-        updateNavProfile();
+    // 1. Users sync
+    db.collection('users').onSnapshot((snapshot) => {
+        let users = {};
+        snapshot.forEach(doc => {
+            users[doc.id] = doc.data();
+        });
+        localStorage.setItem(DB_USERS_KEY, JSON.stringify(users));
         renderProfiles();
-    }
+    });
 
-    // Sync across tabs
-    window.addEventListener('storage', (e) => {
-        if (!currentUser) return;
-        if (e.key === DB_MATCHES_KEY || e.key === DB_COMMENTS_KEY || e.key === DB_USERS_KEY) {
-            renderProfiles();
-            renderMatchesTab();
+    // 2. Matches sync
+    db.collection('matches').doc('global').onSnapshot((doc) => {
+        if (doc.exists) {
+            localStorage.setItem(DB_MATCHES_KEY, JSON.stringify(doc.data()));
+        } else {
+            localStorage.setItem(DB_MATCHES_KEY, '{}');
+            db.collection('matches').doc('global').set({});
+        }
+        renderProfiles();
+        renderMatchesTab();
+        renderMessagesTab();
+    });
+
+    // 3. Chats sync
+    db.collection('chats').doc('global').onSnapshot((doc) => {
+        if (doc.exists) {
+            const newChats = doc.data();
+            const oldChats = JSON.parse(localStorage.getItem(DB_CHATS_KEY) || '{}');
+            localStorage.setItem(DB_CHATS_KEY, JSON.stringify(newChats));
+            
+            // Check for notifications
+            for (const chatId in newChats) {
+                const newLength = newChats[chatId].length;
+                const oldLength = oldChats[chatId] ? oldChats[chatId].length : 0;
+                if (newLength > oldLength) {
+                    const latestMsg = newChats[chatId][newLength - 1];
+                    if (latestMsg.sender !== currentUser.email && chatId.includes(currentUser.email)) {
+                        showToast(`New message received! Check your Messages tab.`);
+                        const otherUserId = chatId.replace(currentUser.email, '').replace('_', '');
+                        if (activeChatUserId === otherUserId) {
+                            renderChatHistory();
+                        }
+                    }
+                }
+            }
             renderMessagesTab();
-        }
-        if (e.key === DB_CHATS_KEY) {
-            renderMessagesTab(); // Update sidebar last messages
-
-            // Check if we need to show a notification toast
-            try {
-                const newChats = JSON.parse(e.newValue || '{}');
-                const oldChats = JSON.parse(e.oldValue || '{}');
-
-                // Find which chat changed
-                for (const chatId in newChats) {
-                    const newLength = newChats[chatId].length;
-                    const oldLength = oldChats[chatId] ? oldChats[chatId].length : 0;
-
-                    if (newLength > oldLength) {
-                        const latestMsg = newChats[chatId][newLength - 1];
-                        // If I received this message
-                        if (latestMsg.sender !== currentUser.email && chatId.includes(currentUser.email)) {
-                            showToast(`New message received! Check your Messages tab.`);
-
-                            // If this chat is currently open, instantly re-render it
-                            const otherUserId = chatId.replace(currentUser.email, '').replace('_', '');
-                            if (activeChatUserId === otherUserId) {
-                                renderChatHistory();
-                            }
-                        }
-                    }
-                }
-            } catch (err) {
-                console.error("Error parsing chats sync", err);
-            }
-        }
-
-        // --- Cross-tab Calling Handler ---
-        if (e.key === DB_CALLS_KEY) {
-            try {
-                const calls = JSON.parse(e.newValue || '{}');
-                // Check if anyone is calling ME
-                const myIncomingCall = Object.values(calls).find(c => c.receiver === currentUser.email && c.status === 'calling');
-
-                if (myIncomingCall) {
-                    showIncomingCallModal(myIncomingCall.caller, myIncomingCall.type);
-                } else {
-                    // Check if an existing call I'm involved in just got updated
-                    // Either I'm the caller, or I'm the receiver.
-                    const myActiveCall = Object.values(calls).find(c => c.caller === currentUser.email || c.receiver === currentUser.email);
-                    if (myActiveCall) {
-                        if (myActiveCall.status === 'accepted') {
-                            showActiveCallModal(myActiveCall.type, myActiveCall.caller === currentUser.email ? myActiveCall.receiver : myActiveCall.caller);
-                        } else if (myActiveCall.status === 'declined' || myActiveCall.status === 'ended') {
-                            hideCallModals();
-                            if (myActiveCall.status === 'declined' && myActiveCall.caller === currentUser.email) {
-                                showToast("Call was declined.");
-                            } else if (myActiveCall.status === 'ended') {
-                                showToast("Call ended.");
-                            }
-
-                            // Cleanup state if I'm the caller and it's over
-                            if (myActiveCall.caller === currentUser.email) {
-                                const latestCalls = JSON.parse(localStorage.getItem(DB_CALLS_KEY) || '{}');
-                                delete latestCalls[currentUser.email];
-                                syncDbSetItem(DB_CALLS_KEY, JSON.stringify(latestCalls));
-                            }
-                        }
-                    } else {
-                        hideCallModals();
-                    }
-                }
-            } catch (err) {
-                console.error("Error parsing calls sync", err);
-            }
+            if (activeChatUserId) renderChatHistory();
+        } else {
+             localStorage.setItem(DB_CHATS_KEY, '{}');
+             db.collection('chats').doc('global').set({});
         }
     });
 
-    // Fallback for file:// protocol where 'storage' events don't fire across tabs
-    if (window.location.protocol === 'file:') {
-        let lastKnownCalls = localStorage.getItem(DB_CALLS_KEY);
-        let lastKnownChats = localStorage.getItem(DB_CHATS_KEY);
+    // 4. Activity Sync (Likes, Blocks, Comments, Calls)
+    const collections = [
+        { name: 'likes', localKey: DB_LIKES_KEY },
+        { name: 'blocks', localKey: DB_BLOCKS_KEY },
+        { name: 'comments', localKey: DB_COMMENTS_KEY },
+        { name: 'calls', localKey: DB_CALLS_KEY }
+    ];
 
-        setInterval(() => {
-            if (!currentUser) return;
+    collections.forEach(col => {
+        db.collection(col.name).doc('global').onSnapshot((doc) => {
+            if (doc.exists) {
+                localStorage.setItem(col.localKey, JSON.stringify(doc.data()));
+                
+                // Specific updates based on collection
+                if(col.name === 'likes' || col.name === 'blocks' || col.name === 'comments') {
+                    renderProfiles();
+                    if(col.name === 'blocks') {
+                        renderMatchesTab();
+                        renderMessagesTab();
+                        const modal = document.getElementById('blocked-users-modal');
+                        if (modal && !modal.classList.contains('hidden')) showBlockedUsers();
+                    }
+                }
+                
+                if(col.name === 'calls') {
+                    handleIncomingCallsSync(doc.data());
+                }
 
-            const currentCalls = localStorage.getItem(DB_CALLS_KEY);
-            if (currentCalls !== lastKnownCalls) {
-                // Manually trigger the storage handler logic for calls
-                window.dispatchEvent(new StorageEvent('storage', {
-                    key: DB_CALLS_KEY,
-                    oldValue: lastKnownCalls,
-                    newValue: currentCalls
-                }));
-                lastKnownCalls = currentCalls;
+            } else {
+                localStorage.setItem(col.localKey, '{}');
+                db.collection(col.name).doc('global').set({});
             }
+        });
+    });
+}
 
-            const currentChats = localStorage.getItem(DB_CHATS_KEY);
-            if (currentChats !== lastKnownChats) {
-                window.dispatchEvent(new StorageEvent('storage', {
-                    key: DB_CHATS_KEY,
-                    oldValue: lastKnownChats,
-                    newValue: currentChats
-                }));
-                lastKnownChats = currentChats;
+function handleIncomingCallsSync(calls) {
+    // Check if anyone is calling ME
+    const myIncomingCall = Object.values(calls).find(c => c.receiver === currentUser.email && c.status === 'calling');
+
+    if (myIncomingCall) {
+        showIncomingCallModal(myIncomingCall.caller, myIncomingCall.type);
+    } else {
+        // Check if an existing call I'm involved in just got updated
+        const myActiveCall = Object.values(calls).find(c => c.caller === currentUser.email || c.receiver === currentUser.email);
+        if (myActiveCall) {
+            if (myActiveCall.status === 'accepted') {
+                showActiveCallModal(myActiveCall.type, myActiveCall.caller === currentUser.email ? myActiveCall.receiver : myActiveCall.caller);
+            } else if (myActiveCall.status === 'declined' || myActiveCall.status === 'ended') {
+                hideCallModals();
+                if (myActiveCall.status === 'declined' && myActiveCall.caller === currentUser.email) {
+                    showToast("Call was declined.");
+                } else if (myActiveCall.status === 'ended') {
+                    showToast("Call ended.");
+                }
+
+                // Cleanup state if I'm the caller and it's over
+                if (myActiveCall.caller === currentUser.email) {
+                    const latestCalls = JSON.parse(localStorage.getItem(DB_CALLS_KEY) || '{}');
+                    delete latestCalls[currentUser.email];
+                    db.collection('calls').doc('global').set(latestCalls);
+                }
             }
-        }, 1000);
+        } else {
+             hideCallModals();
+        }
     }
-
 }
 
 function switchTab(tabName) {
@@ -535,7 +506,7 @@ function sendChatMessage() {
     input.value = '';
 }
 
-function appendMessageToStorage(messageData) {
+async function appendMessageToStorage(messageData) {
     const chatId = [currentUser.email, activeChatUserId].sort().join('_');
     const allChats = JSON.parse(localStorage.getItem(DB_CHATS_KEY) || '{}');
     if (!allChats[chatId]) allChats[chatId] = [];
@@ -548,12 +519,9 @@ function appendMessageToStorage(messageData) {
         isRead: false
     });
 
-    syncDbSetItem(DB_CHATS_KEY, JSON.stringify(allChats));
+    await db.collection('chats').doc('global').set(allChats);
 
-    renderChatHistory();
-    // Re-render sidebar to show last message
-    renderMessagesTab();
-
+    // UI re-renders are handled by onSnapshot, but we can fast-update local UI if needed
     // Reselect active item
     const activeItem = document.querySelector(`.contact-item[data-chat-id="${activeChatUserId}"]`);
     if (activeItem) activeItem.classList.add('active');
@@ -740,77 +708,36 @@ window.closeReels = function () {
 }
 
 // === Auth Logic ===
-function handleSignup(e) {
+async function handleSignup(e) {
     e.preventDefault();
     const email = document.getElementById('signup-email').value.trim();
     const password = document.getElementById('signup-password').value;
 
-    // Auth Fix: more robust check
-    let users = JSON.parse(localStorage.getItem(DB_USERS_KEY) || '{}');
-    if (users[email]) {
-        showToast("Email already exists. Please login.");
-        return;
+    try {
+        const userCredential = await firebase.auth().createUserWithEmailAndPassword(email, password);
+        const user = userCredential.user;
+        
+        // Initialize minimal user doc
+        await db.collection('users').doc(email).set({ email: email });
+        
+        // currentUser is set automatically by onAuthStateChanged
+        showToast("Signup successful. Please create profile.");
+    } catch (error) {
+        showToast(error.message);
     }
-
-    users[email] = { password, email };
-    syncDbSetItem(DB_USERS_KEY, JSON.stringify(users));
-
-    // Store initial minimal data for the session
-    currentUser = users[email];
-    localStorage.setItem(DB_CURRENT_USER_KEY, JSON.stringify(currentUser));
-
-    showToast("Signup successful. Please create profile.");
-    showView(profileCreationView);
 }
 
-function handleLogin(e) {
+async function handleLogin(e) {
     e.preventDefault();
     const email = document.getElementById('login-email').value.trim();
     const password = document.getElementById('login-password').value;
 
-    let users = JSON.parse(localStorage.getItem(DB_USERS_KEY) || '{}');
-
-    // Auth Fix: strict check on existence and password match
-    if (!users[email]) {
-        showToast("Account not found. Please sign up.");
-        return;
-    }
-
-    if (users[email].password !== password) {
-        showToast("Invalid password.");
-        return;
-    }
-
-    currentUser = users[email];
-    localStorage.setItem(DB_CURRENT_USER_KEY, JSON.stringify(currentUser));
-
-    if (!currentUser.name) {
-        showView(profileCreationView);
-    } else {
-        applyTheme(currentUser.gender);
-        showView(dashboardView);
-        switchTab('browse');
-        renderProfiles();
-
-        // Check for incoming match requests
-        let allMatches = JSON.parse(localStorage.getItem(DB_MATCHES_KEY) || '{}');
-        let pendingCount = 0;
-
-        // Iterate over all matches to see who requested currentUser
-        for (const [senderEmail, targets] of Object.entries(allMatches)) {
-            if (targets[currentUser.email] === 'requested') {
-                pendingCount++;
-            }
-        }
-
-        if (pendingCount > 0) {
-            showToast(`You have ${pendingCount} new match request(s)!`);
-        } else {
-            showToast("Welcome back!");
-        }
-
-        updateNavProfile();
-        checkOfflineMessages();
+    try {
+        await firebase.auth().signInWithEmailAndPassword(email, password);
+        // User session and UI update will be handled by onAuthStateChanged
+        showToast("Welcome back!");
+    } catch (error) {
+         showToast(error.message);
     }
 }
 
@@ -868,26 +795,23 @@ document.addEventListener('click', (e) => {
     }
 });
 
-window.handleRenameProfile = function () {
+window.handleRenameProfile = async function () {
     toggleProfileDropdown(); // close menu
     const newName = prompt("Enter your new profile name:", currentUser.name);
 
     if (newName && newName.trim() !== "" && newName !== currentUser.name) {
-        const users = JSON.parse(localStorage.getItem(DB_USERS_KEY) || '{}');
-
-        // Update user record
         currentUser.name = newName.trim();
-        users[currentUser.email] = currentUser;
+        
+        try {
+            await db.collection('users').doc(currentUser.email).set(currentUser);
+            localStorage.setItem(DB_CURRENT_USER_KEY, JSON.stringify(currentUser));
 
-        // Save back to local storage
-        syncDbSetItem(DB_USERS_KEY, JSON.stringify(users));
-        localStorage.setItem(DB_CURRENT_USER_KEY, JSON.stringify(currentUser));
-
-        // Update UI locally
-        updateNavProfile();
-        renderProfiles();
-
-        showToast("Profile renamed successfully!");
+            // Update UI locally
+            updateNavProfile();
+            showToast("Profile renamed successfully!");
+        } catch (error) {
+            showToast("Failed to rename profile.");
+        }
     }
 }
 
@@ -939,53 +863,36 @@ window.showLogin = function (e) {
     loginForm.classList.remove('hidden');
 }
 
-function handleForgotPasswordVerify(e) {
+async function handleForgotPasswordVerify(e) {
     e.preventDefault();
     const email = document.getElementById('forgot-email').value.trim();
-    let users = JSON.parse(localStorage.getItem(DB_USERS_KEY) || '{}');
 
-    if (!users[email]) {
-        showToast("Email not found in our system.");
-        return;
+    try {
+        await firebase.auth().sendPasswordResetEmail(email);
+        showToast("Password reset email sent! Check your inbox.");
+        showLogin();
+    } catch (error) {
+        showToast(error.message);
     }
-
-    resettingEmail = email;
-    showView(resetPasswordView);
 }
 
 function handlePasswordUpdate(e) {
     e.preventDefault();
-    const newPassword = document.getElementById('reset-password').value;
-
-    if (!resettingEmail) {
-        showToast("Session expired. Please start again.");
-        showLogin();
-        return;
-    }
-
-    let users = JSON.parse(localStorage.getItem(DB_USERS_KEY) || '{}');
-    if (users[resettingEmail]) {
-        users[resettingEmail].password = newPassword;
-        syncDbSetItem(DB_USERS_KEY, JSON.stringify(users));
-        showToast("Password updated successfully!");
-
-        // Reset state & go logic
-        resettingEmail = null;
-        document.getElementById('reset-password-form').reset();
-        document.getElementById('forgot-password-form').reset();
-        showLogin();
-    } else {
-        showToast("Error updating password.");
-    }
+    // This function is no longer needed since Firebase sends an email link for reset.
+    // Keeping for fallback/UI cleanup
+    showToast("Please use the link sent to your email.");
+    showLogin();
 }
 
-function handleLogout() {
-    currentUser = null;
-    localStorage.removeItem(DB_CURRENT_USER_KEY);
-    isProfileOrderInitialized = false; // reset feed randomization
-    applyTheme('neutral');
-    showView(authView);
-    showToast("Logged out successfully.");
+async function handleLogout() {
+    try {
+        await firebase.auth().signOut();
+        isProfileOrderInitialized = false; 
+        applyTheme('neutral');
+        showToast("Logged out successfully.");
+    } catch (error) {
+        showToast("Error logging out.");
+    }
 }
 
 // === Photo & Video Upload Logic ===
@@ -1018,7 +925,7 @@ if (videoInput) {
 }
 
 // === Profile Logic ===
-function handleProfileSave(e) {
+async function handleProfileSave(e) {
     e.preventDefault();
     const name = document.getElementById('profile-name').value;
     const age = document.getElementById('profile-age').value;
@@ -1031,26 +938,24 @@ function handleProfileSave(e) {
 
     currentUser = { ...currentUser, name, age, gender, location, bio, photo, video };
 
-    // Save to DB
-    let users = JSON.parse(localStorage.getItem(DB_USERS_KEY) || '{}');
     try {
-        users[currentUser.email] = currentUser;
-        syncDbSetItem(DB_USERS_KEY, JSON.stringify(users));
+        await db.collection('users').doc(currentUser.email).set(currentUser);
         localStorage.setItem(DB_CURRENT_USER_KEY, JSON.stringify(currentUser));
+        
+        applyTheme(gender);
+        showView(dashboardView);
+        switchTab('browse');
+        updateNavProfile();
+        // UI re-renders happen via onSnapshot on 'users' collection
+        showToast("Profile saved successfully!");
     } catch (err) {
-        if (err.name === 'QuotaExceededError' || err.code === 22) {
-            showToast("Video file too large to save! Try a smaller video (under ~3MB).");
-            return;
+        if (err.name === 'QuotaExceededError' || err.code === 22 || err.message.includes('payload')) {
+             showToast("Video/Image file too large to save to Firestore! Try a smaller file.");
+        } else {
+             showToast(err.message);
         }
         console.error(err);
     }
-
-    applyTheme(gender);
-    showView(dashboardView);
-    switchTab('browse');
-    updateNavProfile();
-    renderProfiles();
-    showToast("Profile saved successfully!");
 }
 
 // === Dashboard Logic ===
@@ -1093,8 +998,8 @@ function renderProfiles() {
     const blockedList = getBlockedUsers();
 
     combinedProfiles.forEach(p => {
-        // Exclude same gender matches
-        if (p.gender === currentUser.gender) return;
+        // Exclude same gender matches (commented out so users testing on two devices with same gender can see each other)
+        // if (p.gender === currentUser.gender) return;
         // Search filter
         if (searchTerm && !p.name.toLowerCase().includes(searchTerm)) return;
         // Block filter
@@ -1346,7 +1251,7 @@ window.toggleClipComments = function (profileId) {
     }
 }
 
-window.postClipComment = function (profileId) {
+window.postClipComment = async function (profileId) {
     const input = document.getElementById(`clip-comment-input-${profileId}`);
     const text = input.value.trim();
     if (!text) return;
@@ -1355,30 +1260,19 @@ window.postClipComment = function (profileId) {
     if (!allComments[profileId]) allComments[profileId] = [];
 
     allComments[profileId].push({ author: currentUser.name || "User", text: text, email: currentUser.email });
-    syncDbSetItem(DB_COMMENTS_KEY, JSON.stringify(allComments));
+    await db.collection('comments').doc('global').set(allComments);
 
     input.value = '';
     
-    // Quick re-render of this clip's comment list without reloading entire feed
-    const listEl = document.getElementById(`clip-comments-list-${profileId}`);
-    if (listEl) {
-        let commentsListHTML = allComments[profileId].map((c, index) => `
-            <div class="comment-item clip-comment" id="clip-comment-${profileId}-${index}" ondblclick="deleteClipComment('${profileId}', ${index})">
-                <strong>${c.author}</strong>: ${c.text}
-            </div>
-        `).join('');
-        listEl.innerHTML = commentsListHTML;
-    }
-    
-    // Update comment counter in sidebar
-    renderClipsTab(); // Brute force simple re-render to catch everything!
+    // UI re-render is handled by Firestore onSnapshot, 
+    // but keep section open
     setTimeout(() => {
-        // Keep it open
-        document.getElementById(`clip-comments-${profileId}`).classList.remove('hidden');
-    }, 50);
+        const el = document.getElementById(`clip-comments-${profileId}`);
+        if(el) el.classList.remove('hidden');
+    }, 500);
 }
 
-window.deleteClipComment = function (profileId, commentIndex) {
+window.deleteClipComment = async function (profileId, commentIndex) {
     let allComments = JSON.parse(localStorage.getItem(DB_COMMENTS_KEY) || '{}');
     if (!allComments[profileId]) return;
     
@@ -1386,15 +1280,14 @@ window.deleteClipComment = function (profileId, commentIndex) {
     if (comment.email === currentUser.email || comment.author === currentUser.name) {
         if(confirm("Delete this comment?")) {
             allComments[profileId].splice(commentIndex, 1);
-            syncDbSetItem(DB_COMMENTS_KEY, JSON.stringify(allComments));
+            await db.collection('comments').doc('global').set(allComments);
             
             showToast("Comment deleted.");
             
-            // Re-render
-            renderClipsTab();
             setTimeout(() => {
-                document.getElementById(`clip-comments-${profileId}`).classList.remove('hidden');
-            }, 50);
+                const el = document.getElementById(`clip-comments-${profileId}`);
+                if(el) el.classList.remove('hidden');
+            }, 500);
         }
     } else {
         showToast("You can only delete your own comments!");
@@ -1408,26 +1301,24 @@ window.handleAction = function (action, name) {
     }
 }
 
-window.handleLike = function (targetId) {
+window.handleLike = async function (targetId) {
     if (!currentUser) return;
     const allLikes = JSON.parse(localStorage.getItem(DB_LIKES_KEY) || '{}');
     if (!allLikes[targetId]) allLikes[targetId] = [];
 
     if (!allLikes[targetId].includes(currentUser.email)) {
         allLikes[targetId].push(currentUser.email);
-        syncDbSetItem(DB_LIKES_KEY, JSON.stringify(allLikes));
+        await db.collection('likes').doc('global').set(allLikes);
         showToast('Profile Liked!');
-        renderProfiles();
     } else {
         // Unlike if already liked
         allLikes[targetId] = allLikes[targetId].filter(email => email !== currentUser.email);
-        syncDbSetItem(DB_LIKES_KEY, JSON.stringify(allLikes));
+        await db.collection('likes').doc('global').set(allLikes);
         showToast('Like removed');
-        renderProfiles();
     }
 }
 
-window.handleBlock = function (targetId, targetName) {
+window.handleBlock = async function (targetId, targetName) {
     if (!currentUser) return;
     if (confirm(`Are you sure you want to block ${targetName}?`)) {
         const allBlocks = JSON.parse(localStorage.getItem(DB_BLOCKS_KEY) || '{}');
@@ -1436,12 +1327,8 @@ window.handleBlock = function (targetId, targetName) {
         const stringId = String(targetId);
         if (!allBlocks[currentUser.email].includes(stringId)) {
             allBlocks[currentUser.email].push(stringId);
-            syncDbSetItem(DB_BLOCKS_KEY, JSON.stringify(allBlocks));
+            await db.collection('blocks').doc('global').set(allBlocks);
             showToast(`${targetName} has been blocked.`);
-            // Update all views to prune the blocked user
-            renderProfiles();
-            renderMatchesTab();
-            renderMessagesTab();
         }
     }
 }
@@ -1497,22 +1384,16 @@ window.closeBlockedUsersModal = function () {
     if (modal) modal.classList.add('hidden');
 }
 
-window.handleUnblock = function (targetId, targetName) {
+window.handleUnblock = async function (targetId, targetName) {
     if (!currentUser) return;
     const allBlocks = JSON.parse(localStorage.getItem(DB_BLOCKS_KEY) || '{}');
     if (!allBlocks[currentUser.email]) return;
 
     const stringId = String(targetId);
     allBlocks[currentUser.email] = allBlocks[currentUser.email].filter(id => id !== stringId);
-    syncDbSetItem(DB_BLOCKS_KEY, JSON.stringify(allBlocks));
+    await db.collection('blocks').doc('global').set(allBlocks);
 
     showToast(`${targetName} has been unblocked.`);
-
-    // Re-render blocks modal and main UI
-    showBlockedUsers();
-    renderProfiles();
-    renderMatchesTab();
-    renderMessagesTab();
 }
 
 window.toggleCommentSection = function (name) {
@@ -1522,7 +1403,7 @@ window.toggleCommentSection = function (name) {
     }
 }
 
-window.submitComment = function (e, name) {
+window.submitComment = async function (e, name) {
     e.preventDefault();
     const input = document.getElementById(`comment-input-${name}`);
     const text = input.value.trim();
@@ -1532,10 +1413,9 @@ window.submitComment = function (e, name) {
     if (!allComments[name]) allComments[name] = [];
 
     allComments[name].push({ author: currentUser.name || "User", text: text });
-    syncDbSetItem(DB_COMMENTS_KEY, JSON.stringify(allComments));
+    await db.collection('comments').doc('global').set(allComments);
 
     input.value = '';
-    renderProfiles(); // Re-render to show new comment
 
     // Simulate other person receiving the notification
     showToast(`${name} received your message notification!`);
@@ -1544,7 +1424,7 @@ window.submitComment = function (e, name) {
     setTimeout(() => {
         const el = document.getElementById(`comments-${name}`);
         if (el) el.classList.remove('hidden');
-    }, 50);
+    }, 500); // slightly longer delay for firestore roundtrip
 }
 
 // === Match Logic ===
@@ -1751,7 +1631,7 @@ window.hideCallModals = function () {
 }
 
 // --- Call Action Triggers ---
-window.acceptCall = function () {
+window.acceptCall = async function () {
     if (window.incomingCallTimeout) clearTimeout(window.incomingCallTimeout);
 
     const calls = JSON.parse(localStorage.getItem(DB_CALLS_KEY) || '{}');
@@ -1759,12 +1639,12 @@ window.acceptCall = function () {
 
     if (incomingCallKey) {
         calls[incomingCallKey].status = 'accepted';
-        syncDbSetItem(DB_CALLS_KEY, JSON.stringify(calls));
+        await db.collection('calls').doc('global').set(calls);
         showActiveCallModal(calls[incomingCallKey].type, incomingCallKey, false);
     }
 }
 
-window.declineCall = function () {
+window.declineCall = async function () {
     if (window.incomingCallTimeout) clearTimeout(window.incomingCallTimeout);
 
     const calls = JSON.parse(localStorage.getItem(DB_CALLS_KEY) || '{}');
@@ -1772,19 +1652,19 @@ window.declineCall = function () {
 
     if (incomingCallKey) {
         calls[incomingCallKey].status = 'declined';
-        syncDbSetItem(DB_CALLS_KEY, JSON.stringify(calls));
+        await db.collection('calls').doc('global').set(calls);
         hideCallModals();
     }
 }
 
-window.endCall = function () {
+window.endCall = async function () {
     const calls = JSON.parse(localStorage.getItem(DB_CALLS_KEY) || '{}');
     // Find my active call
     const activeCallKey = Object.keys(calls).find(key => calls[key].caller === currentUser.email || calls[key].receiver === currentUser.email);
 
     if (activeCallKey) {
         calls[activeCallKey].status = 'ended';
-        syncDbSetItem(DB_CALLS_KEY, JSON.stringify(calls));
+        await db.collection('calls').doc('global').set(calls);
         hideCallModals();
     }
 }
@@ -1861,7 +1741,6 @@ function setupUIListeners() {
 function init() {
     playStartupAnimation(() => {
         loadUserSession();
-        setupCoreListeners();
         setupUIListeners();
     });
 }

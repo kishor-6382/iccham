@@ -2,7 +2,7 @@
   "dependencies": {
     "cors": "^2.8.6",
     "express": "^5.2.1",
-    "playwright": "^1.58.2",
-    "socket.io": "^4.8.3"
+    "firebase": "^12.10.0",
+    "playwright": "^1.58.2"
   }
 }
